@@ -1,16 +1,31 @@
 """First 5m rejection of the 1H / 4H liquidity boxes (same rules as the 'Vibe Zones' indicator)."""
-import json, os, sys, time, urllib.parse, urllib.request
+import json, os, sys, time, urllib.parse, urllib.request, threading
 from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT",
-           "DOGEUSDT", "ADAUSDT", "TRXUSDT", "AVAXUSDT", "LINKUSDT"]
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "HYPEUSDT", "XMRUSDT"]
+# Pivot lookback used to detect a box. The indicator's full set is (14, 42, 120); 14 and even 42
+# still create boxes that form and get invalidated within a few candles during a trend — minor,
+# short-lived noise. Keeping only 120 (the longest lookback) matches what you see on the real
+# chart: a handful of major, persistent zones, not dozens of small ones.
+PIVOT_WINDOWS = (120,)
 PER_SIDE, WIDTH = 3, 1.0          # indicator settings
 BODY_OUTSIDE = True               # whole body outside the box (False: close only)
 MAX_LATE = 30 * 60_000            # do not send signals older than 30 minutes
 STATE = "zones_state.json"
 MS = {"5m": 300_000, "1h": 3_600_000, "4h": 14_400_000}
 
+MAX_WORKERS = len(SYMBOLS)         # every symbol checked fully in parallel (only 7 of them)
+MIN_REQUEST_GAP = 0.05              # seconds between ANY two HTTP requests, across all threads combined (~20 req/s)
+_rate_lock = threading.Lock()
+_last_call = [0.0]
+
 def get(url):
+    with _rate_lock:                                  # global throttle: safe even with several threads hitting
+        wait = _last_call[0] + MIN_REQUEST_GAP - time.time()  # the API at once, since no two requests ever fire closer
+        if wait > 0:                                   # than MIN_REQUEST_GAP apart, regardless of which thread sends them
+            time.sleep(wait)
+        _last_call[0] = time.time()
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=20) as res:
         return json.load(res)
@@ -25,7 +40,6 @@ def candles(symbol, interval, pages):
     rows, end = {}, ""
     for _ in range(pages):
         body = get(base + end)
-        time.sleep(0.12)
         if not body.get("data"):
             break
         for d in body["data"]:
@@ -43,7 +57,7 @@ def levels(k, ms):
         full = i >= 776
         cells.append((max(highs[i-776:i+1]) - min(lows[i-776:i+1])) / 200 if full else c["c"] * 0.001)
     for side, vals, pick, field in ((1, highs, max, "h"), (-1, lows, min, "l")):
-        series = [[pick(vals[max(0, i-n+1):i+1]) for i in range(len(k))] for n in (14, 42, 120)]
+        series = [[pick(vals[max(0, i-n+1):i+1]) for i in range(len(k))] for n in PIVOT_WINDOWS]
         alive = []
         for i, c in enumerate(k):
             end = c["time"] + ms
@@ -51,7 +65,7 @@ def levels(k, ms):
                 if side * (c[field] - lv["price"]) >= 0 or i - lv["i"] > 1000:
                     lv["died"] = end
                     alive.remove(lv)
-            for n, s in zip((14, 42, 120), series):
+            for n, s in zip(PIVOT_WINDOWS, series):
                 if i >= n + 2 and side * (s[i] - s[i-3]) > 0 and s[i] == s[i-1]:
                     same = [x for x in alive if abs(x["price"] - s[i]) <= s[i] * 4e-6]
                     if same:
@@ -110,13 +124,19 @@ def check(symbol, sent, now):
         send(f"{title} | {symbol} | 5m\nنقدینگی {' ، '.join(zones)}\nقیمت: {c['c']:.8g}\n{when:%m-%d %H:%M}")
 
 def run(sent):
+    now = time.time() * 1000                          # one shared reference point for this whole run
     failed = 0
-    for symbol in SYMBOLS:
-        try:
-            check(symbol, sent, time.time() * 1000)
-        except Exception as e:                       # one coin must not stop the others
-            failed += 1
-            print(symbol, "error:", type(e).__name__, getattr(e, "code", ""))
+    # Keys are "{symbol}-{name}-{side}-{price}", unique per symbol, so threads never
+    # touch the same key in `sent` at once — safe to share the list without a lock.
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futures = {ex.submit(check, symbol, sent, now): symbol for symbol in SYMBOLS}
+        for fut in as_completed(futures):
+            symbol = futures[fut]
+            try:
+                fut.result()
+            except Exception as e:                    # one coin must not stop the others
+                failed += 1
+                print(symbol, "error:", type(e).__name__, getattr(e, "code", ""))
     del sent[:-2000]
     with open(STATE, "w") as f:
         json.dump(sent, f)
