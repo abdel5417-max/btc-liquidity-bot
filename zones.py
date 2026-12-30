@@ -3,7 +3,7 @@ import json, os, sys, time, urllib.parse, urllib.request, threading
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "HYPEUSDT", "XMRUSDT"]
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "HYPEUSDT", "XMRUSDT", "LINKUSDT"]
 # Pivot lookback used to detect a box. The indicator's full set is (14, 42, 120); 14 and even 42
 # still create boxes that form and get invalidated within a few candles during a trend — minor,
 # short-lived noise. Keeping only 120 (the longest lookback) matches what you see on the real
