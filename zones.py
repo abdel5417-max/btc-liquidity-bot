@@ -1,19 +1,48 @@
 """First 5m rejection of the 1H / 4H liquidity boxes (same rules as the 'Vibe Zones' indicator)."""
 import json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT",
-           "DOGEUSDT", "ADAUSDT", "TRXUSDT", "AVAXUSDT", "LINKUSDT"]
+CORE_SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "LINKUSDT"]
+TOP_N_BY_VOLUME = 20              # how many extra high-volume coins to add on top of CORE_SYMBOLS
+EXCLUDE = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT"}   # stablecoin pairs, not useful here
 PER_SIDE, WIDTH = 3, 1.0          # indicator settings
 BODY_OUTSIDE = True               # whole body outside the box (False: close only)
 MAX_LATE = 30 * 60_000            # do not send signals older than 30 minutes
 STATE = "zones_state.json"
 MS = {"5m": 300_000, "1h": 3_600_000, "4h": 14_400_000}
 
+MAX_WORKERS = 8                   # symbols processed in parallel
+MIN_REQUEST_GAP = 0.05             # seconds between ANY two HTTP requests, across all threads combined (~20 req/s)
+_rate_lock = threading.Lock()
+_last_call = [0.0]
+
 def get(url):
+    with _rate_lock:                                  # global throttle: safe even with MAX_WORKERS threads hitting
+        wait = _last_call[0] + MIN_REQUEST_GAP - time.time()  # the API at once, since no two requests ever fire closer
+        if wait > 0:                                   # than MIN_REQUEST_GAP apart, regardless of which thread sends them
+            time.sleep(wait)
+        _last_call[0] = time.time()
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=20) as res:
         return json.load(res)
+
+def top_symbols_by_volume(n):
+    """Every USDT pair on Bitunix futures, ranked by 24h quote volume (highest first)."""
+    body = get("https://fapi.bitunix.com/api/v1/futures/market/tickers")
+    rows = [d for d in body.get("data", []) if d["symbol"].endswith("USDT") and d["symbol"] not in EXCLUDE]
+    rows.sort(key=lambda d: float(d.get("quoteVol", 0) or 0), reverse=True)
+    return [d["symbol"] for d in rows[:n]]
+
+def build_symbols():
+    """CORE_SYMBOLS first, then the top-volume coins not already in that list."""
+    try:
+        extra = [s for s in top_symbols_by_volume(TOP_N_BY_VOLUME + len(CORE_SYMBOLS)) if s not in CORE_SYMBOLS]
+    except Exception as e:
+        print("volume fetch failed, using core symbols only:", type(e).__name__)
+        extra = []
+    return CORE_SYMBOLS + extra[:TOP_N_BY_VOLUME]
 
 def send(text):
     token = os.environ.get("BOT_TOKEN") or os.environ["TELEGRAM_TOKEN"]
@@ -25,7 +54,6 @@ def candles(symbol, interval, pages):
     rows, end = {}, ""
     for _ in range(pages):
         body = get(base + end)
-        time.sleep(0.12)
         if not body.get("data"):
             break
         for d in body["data"]:
@@ -110,17 +138,27 @@ def check(symbol, sent, now):
         send(f"{title} | {symbol} | 5m\nنقدینگی {' ، '.join(zones)}\nقیمت: {c['c']:.8g}\n{when:%m-%d %H:%M}")
 
 def run(sent):
+    symbols = build_symbols()                         # CORE_SYMBOLS first, then top-volume extras
+    print("tracking", len(symbols), "symbols:", ", ".join(symbols))
+    now = time.time() * 1000                          # one shared reference point for this whole run
     failed = 0
-    for symbol in SYMBOLS:
-        try:
-            check(symbol, sent, time.time() * 1000)
-        except Exception as e:                       # one coin must not stop the others
-            failed += 1
-            print(symbol, "error:", type(e).__name__, getattr(e, "code", ""))
+    # Keys are "{symbol}-{name}-{side}-{price}", unique per symbol, so threads never
+    # touch the same key in `sent` at once — safe to share the list without a lock.
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(symbols))) as ex:
+        # dict preserves submission order; CORE_SYMBOLS (submitted first) get the
+        # first free worker slots, so they are always checked and alerted on first.
+        futures = {ex.submit(check, symbol, sent, now): symbol for symbol in symbols}
+        for fut in as_completed(futures):
+            symbol = futures[fut]
+            try:
+                fut.result()
+            except Exception as e:                    # one coin must not stop the others
+                failed += 1
+                print(symbol, "error:", type(e).__name__, getattr(e, "code", ""))
     del sent[:-2000]
     with open(STATE, "w") as f:
         json.dump(sent, f)
-    if failed == len(SYMBOLS):
+    if failed == len(symbols):
         raise SystemExit("all symbols failed")
 
 def main():
