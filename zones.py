@@ -61,8 +61,12 @@ def levels(k, ms):
         alive = []
         for i, c in enumerate(k):
             end = c["time"] + ms
+            half = cells[i] * WIDTH / 2
             for lv in alive[:]:
-                if side * (c[field] - lv["price"]) >= 0 or i - lv["i"] > 1000:
+                edge = lv["price"] - side * half                      # same "near edge" used for the rejection signal
+                # Invalidate when the candle's BODY closes inside the box or breaks all the way
+                # through it (close at/beyond the near edge) — a wick alone never kills a box.
+                if side * (c["c"] - edge) >= 0 or i - lv["i"] > 1000:
                     lv["died"] = end
                     alive.remove(lv)
             for n, s in zip(PIVOT_WINDOWS, series):
