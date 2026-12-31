@@ -2,7 +2,9 @@
 
 Liquidity boxes of the 1H / 4H timeframes (same rules as the 'Vibe Zones' indicator)
 on Bitunix LINEAR futures. The FIRST 5m candle whose wick enters / touches a box
-while its body closes outside the box sends an immediate Telegram alert.
+while its body closes outside the box is the "rejection candle". The alert is sent only
+when the NEXT 5m candle is a reversal candle (bearish for an upper box, bullish for a lower
+box) whose body also closes outside the box.
 Standard library only. One run = one check (GitHub Actions); `python zones.py loop` for a local loop.
 """
 import bisect, json, math, os, sys, time, urllib.parse, urllib.request
@@ -94,7 +96,7 @@ def levels(k, ms, tick):
 
 
 def first_rejections(m5, htf):
-    """Returns {zone key: (candle, tf name, side, level price, box low, box high)}."""
+    """Returns {zone key: (candle, tf name, side, level price, box low, box high, index in m5)}."""
     first = {}
     for idx, c in enumerate(m5):
         t = c["time"]
@@ -119,7 +121,7 @@ def first_rejections(m5, htf):
                     body = c["c"] if not BODY_OUTSIDE else (max if side == 1 else min)(c["o"], c["c"])
                     if side * (c[wick] - edge) >= 0 and side * (body - edge) < 0:
                         first.setdefault(f"{name}-{side}-{price}",
-                                         (c, name, side, price, price - half, price + half))
+                                         (c, name, side, price, price - half, price + half, idx))
     return first
 
 
@@ -130,27 +132,37 @@ def check(symbol, sent, now):
         lvs, cells = levels(candles(symbol, interval, 6), MS[interval], TICK[symbol])
         htf.append((name, MS[interval], lvs, cells))
     groups = {}
-    for key, (c, name, side, price, lo, hi) in first_rejections(m5, htf).items():
+    for key, (c, name, side, price, lo, hi, idx) in first_rejections(m5, htf).items():
         key = f"{symbol}-{key}"
         if key in sent:
             continue
-        sent.append(key)                              # one alert per box
-        if now - (c["time"] + MS["5m"]) <= MAX_LATE:
+        if idx + 1 >= len(m5):
+            continue                                  # confirmation candle not closed yet: keep waiting
+        r = m5[idx + 1]                               # the NEXT candle decides
+        sent.append(key)                              # one decision per box (signal or cancelled)
+        if r["time"] != c["time"] + MS["5m"]:
+            continue                                  # gap in data: skip
+        if side == 1:                                 # upper box -> bearish reversal, body below the box
+            ok = r["c"] < r["o"] and max(r["o"], r["c"]) < lo
+        else:                                         # lower box -> bullish reversal, body above the box
+            ok = r["c"] > r["o"] and min(r["o"], r["c"]) > hi
+        if ok and now - (r["time"] + MS["5m"]) <= MAX_LATE:
             kind = "سقف (Upper)" if side == 1 else "کف (Lower)"
             line = (f"• باکس نقدینگی {name} - {kind}\n"
                     f"  سطح: {price:.8g}\n"
-                    f"  محدوده باکس: {lo:.8g} تا {hi:.8g}")
-            groups.setdefault((c["time"], side), (c, []))[1].append(line)
+                    f"  محدوده باکس: {lo:.8g} تا {hi:.8g}\n"
+                    f"  کندل اول (ریجکشن): High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}")
+            groups.setdefault((r["time"], side), (r, []))[1].append(line)
     for (t, side), (c, zones) in sorted(groups.items()):
         when = datetime.fromtimestamp((t + MS["5m"]) / 1000, TZ)
         title = "🔴 Bearish" if side == 1 else "🟢 Bullish"
-        what = ("سایه کندل ۵ دقیقه‌ای وارد باکس نقدینگی (سقف) شد، ولی بدنه‌اش پایین باکس بسته شد."
+        what = ("کندل اول سایه‌اش وارد باکس (سقف) شد و بدنه‌اش بیرون باکس بسته شد؛ کندل بعدی برگشتی (نزولی) بود و بدنه‌اش هم بیرون باکس بسته شد."
                 if side == 1 else
-                "سایه کندل ۵ دقیقه‌ای وارد باکس نقدینگی (کف) شد، ولی بدنه‌اش بالای باکس بسته شد.")
+                "کندل اول سایه‌اش وارد باکس (کف) شد و بدنه‌اش بیرون باکس بسته شد؛ کندل بعدی برگشتی (صعودی) بود و بدنه‌اش هم بیرون باکس بسته شد.")
         send(f"{title} | {symbol} | 5m\n"
-             f"اولین کندل ۵ دقیقه‌ای که سایه‌اش وارد باکس شد:\n{what}\n\n"
+             f"تأیید کندل برگشتی:\n{what}\n\n"
              + "\n".join(zones) +
-             f"\n\nکندل: Open {c['o']:.8g} | High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}"
+             f"\n\nکندل تأیید: Open {c['o']:.8g} | High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}"
              f"\nزمان بسته شدن: {when:%Y-%m-%d %H:%M} (تهران)")
 
 
