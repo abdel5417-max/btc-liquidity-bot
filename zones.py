@@ -2,9 +2,10 @@
 
 Liquidity boxes of the 1H / 4H timeframes (same rules as the 'Vibe Zones' indicator)
 on Bitunix LINEAR futures. The FIRST 5m candle whose wick enters / touches a box
-while its body closes outside the box is the "rejection candle". The alert is sent only
-when the NEXT 5m candle is a reversal candle (bearish for an upper box, bullish for a lower
-box) whose body also closes outside the box.
+while its body closes outside the box is the "rejection candle". The bot then waits for
+the first reversal candle (bearish for an upper box, bullish for a lower box) whose whole body
+is outside the box. If any candle before that closes inside (or through) the box, the signal
+is cancelled.
 Standard library only. One run = one check (GitHub Actions); `python zones.py loop` for a local loop.
 """
 import bisect, json, math, os, sys, time, urllib.parse, urllib.request
@@ -14,6 +15,7 @@ from datetime import datetime, timezone, timedelta
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "LINKUSDT", "XMRUSDT"]
 PER_SIDE, WIDTH = 3, 1.0          # indicator settings (nearest 3 boxes per side, box width)
 BODY_OUTSIDE = True               # whole body outside the box (False: close only)
+MAX_WAIT = 0                      # max 5m candles to wait for the reversal (0 = no limit)
 MAX_LATE = 30 * 60_000            # do not send signals older than 30 minutes
 STATE = "zones_state.json"
 MS = {"5m": 300_000, "1h": 3_600_000, "4h": 14_400_000}
@@ -125,6 +127,27 @@ def first_rejections(m5, htf):
     return first
 
 
+def confirm(m5, idx, side, edge):
+    """Candles after the rejection candle m5[idx].
+
+    Returns ("signal", reversal candle, candles waited), ("cancel", None, n) or ("wait", None, n).
+    edge = box edge facing the price (box low for an upper box, box high for a lower box).
+    """
+    n = 0
+    for n, j in enumerate(range(idx + 1, len(m5)), 1):
+        x = m5[j]
+        if x["time"] != m5[j-1]["time"] + MS["5m"]:
+            return "cancel", None, n                  # gap in data
+        if side * (x["c"] - edge) >= 0:
+            return "cancel", None, n                  # closed inside / through the box
+        body = max(x["o"], x["c"]) if side == 1 else min(x["o"], x["c"])
+        if side * (x["c"] - x["o"]) < 0 and side * (body - edge) < 0:
+            return "signal", x, n                     # reversal candle, body outside
+        if MAX_WAIT and n >= MAX_WAIT:
+            return "cancel", None, n
+    return "wait", None, n
+
+
 def check(symbol, sent, now):
     m5 = candles(symbol, "5m", 2)
     htf = []
@@ -136,29 +159,24 @@ def check(symbol, sent, now):
         key = f"{symbol}-{key}"
         if key in sent:
             continue
-        if idx + 1 >= len(m5):
-            continue                                  # confirmation candle not closed yet: keep waiting
-        r = m5[idx + 1]                               # the NEXT candle decides
+        status, r, waited = confirm(m5, idx, side, lo if side == 1 else hi)
+        if status == "wait":
+            continue                                  # not decided yet: check again next run
         sent.append(key)                              # one decision per box (signal or cancelled)
-        if r["time"] != c["time"] + MS["5m"]:
-            continue                                  # gap in data: skip
-        if side == 1:                                 # upper box -> bearish reversal, body below the box
-            ok = r["c"] < r["o"] and max(r["o"], r["c"]) < lo
-        else:                                         # lower box -> bullish reversal, body above the box
-            ok = r["c"] > r["o"] and min(r["o"], r["c"]) > hi
-        if ok and now - (r["time"] + MS["5m"]) <= MAX_LATE:
+        if status == "signal" and now - (r["time"] + MS["5m"]) <= MAX_LATE:
             kind = "سقف (Upper)" if side == 1 else "کف (Lower)"
             line = (f"• باکس نقدینگی {name} - {kind}\n"
                     f"  سطح: {price:.8g}\n"
                     f"  محدوده باکس: {lo:.8g} تا {hi:.8g}\n"
-                    f"  کندل اول (ریجکشن): High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}")
+                    f"  کندل اول (ریجکشن): High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}\n"
+                    f"  کندل برگشتی: {waited} کندل بعد از ریجکشن")
             groups.setdefault((r["time"], side), (r, []))[1].append(line)
     for (t, side), (c, zones) in sorted(groups.items()):
         when = datetime.fromtimestamp((t + MS["5m"]) / 1000, TZ)
         title = "🔴 Bearish" if side == 1 else "🟢 Bullish"
-        what = ("کندل اول سایه‌اش وارد باکس (سقف) شد و بدنه‌اش بیرون باکس بسته شد؛ کندل بعدی برگشتی (نزولی) بود و بدنه‌اش هم بیرون باکس بسته شد."
+        what = ("کندل اول سایه‌اش وارد باکس (سقف) شد و بدنه‌اش بیرون باکس بسته شد؛ سپس کندل برگشتی (نزولی) با بدنه بیرون باکس بسته شد و تا آن لحظه هیچ کندلی داخل باکس کلوز نداد."
                 if side == 1 else
-                "کندل اول سایه‌اش وارد باکس (کف) شد و بدنه‌اش بیرون باکس بسته شد؛ کندل بعدی برگشتی (صعودی) بود و بدنه‌اش هم بیرون باکس بسته شد.")
+                "کندل اول سایه‌اش وارد باکس (کف) شد و بدنه‌اش بیرون باکس بسته شد؛ سپس کندل برگشتی (صعودی) با بدنه بیرون باکس بسته شد و تا آن لحظه هیچ کندلی داخل باکس کلوز نداد.")
         send(f"{title} | {symbol} | 5m\n"
              f"تأیید کندل برگشتی:\n{what}\n\n"
              + "\n".join(zones) +
