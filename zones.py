@@ -3,8 +3,8 @@
 Liquidity boxes of the 1H / 4H timeframes (same rules as the 'Vibe Zones' indicator)
 on Bitunix LINEAR futures. The FIRST 5m candle whose wick enters / touches a box
 while its body (open and close) is outside the box is candle 1. The very NEXT candle is candle 2:
-if its body is also outside the box (any colour, its wick may enter), the signal is sent as soon
-as it closes; otherwise the box is cancelled.
+if its body is also outside the box (its wick may enter) AND it closed red (upper box) or green
+(lower box), the signal is sent as soon as it closes; otherwise the box is cancelled.
 Standard library only. One run = one check (GitHub Actions); `python zones.py loop` for a local loop.
 """
 import bisect, json, math, os, sys, threading, time, urllib.parse, urllib.request
@@ -146,7 +146,8 @@ def confirm(m5, idx, side, edge):
     if x["time"] != m5[idx]["time"] + MS["5m"]:
         return "cancel", None                         # gap in data
     body = x["c"] if not BODY_OUTSIDE else (max if side == 1 else min)(x["o"], x["c"])
-    return ("signal", x) if side * (body - edge) < 0 else ("cancel", None)
+    reversal = side * (x["c"] - x["o"]) < 0           # short: red candle, long: green candle
+    return ("signal", x) if reversal and side * (body - edge) < 0 else ("cancel", None)
 
 
 def htf_levels(symbol, interval, needed):
@@ -192,8 +193,9 @@ def check(symbol, sent, now, expect=0):
     for (t, side), (c, zones) in sorted(groups.items()):
         when = datetime.fromtimestamp((t + MS["5m"]) / 1000, TZ)
         title = "🔴 Bearish" if side == 1 else "🟢 Bullish"
+        colour = "قرمز" if side == 1 else "سبز"
         send(f"{title} | {symbol} | 5m\n"
-             f"کندل دوم هم بدنه‌اش بیرون باکس بسته شد.\n\n"
+             f"کندل دوم {colour} بود و بدنه‌اش بیرون باکس بسته شد.\n\n"
              + "\n".join(zones) +
              f"\n\nکندل دوم: Open {c['o']:.8g} | High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}"
              f"\nزمان بسته شدن: {when:%Y-%m-%d %H:%M} (تهران)")
