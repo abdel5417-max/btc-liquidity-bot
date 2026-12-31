@@ -2,25 +2,36 @@
 
 Liquidity boxes of the 1H / 4H timeframes (same rules as the 'Vibe Zones' indicator)
 on Bitunix LINEAR futures. The FIRST 5m candle whose wick enters / touches a box
-while its body closes outside the box is the "rejection candle". The bot then waits for
-the first reversal candle (bearish for an upper box, bullish for a lower box) whose whole body
-is outside the box. If any candle before that closes inside (or through) the box, the signal
-is cancelled.
+while its body (open and close) is outside the box is candle 1. The very NEXT candle is candle 2:
+if its body is also outside the box (any colour, its wick may enter), the signal is sent as soon
+as it closes; otherwise the box is cancelled.
 Standard library only. One run = one check (GitHub Actions); `python zones.py loop` for a local loop.
 """
-import bisect, json, math, os, sys, time, urllib.parse, urllib.request
+import bisect, json, math, os, sys, threading, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "LINKUSDT", "XMRUSDT"]
 PER_SIDE, WIDTH = 3, 1.0          # indicator settings (nearest 3 boxes per side, box width)
 BODY_OUTSIDE = True               # whole body outside the box (False: close only)
-MAX_WAIT = 0                      # max 5m candles to wait for the reversal (0 = no limit)
 MAX_LATE = 30 * 60_000            # do not send signals older than 30 minutes
 STATE = "zones_state.json"
 MS = {"5m": 300_000, "1h": 3_600_000, "4h": 14_400_000}
 TICK = {}                          # price step per symbol (Pine: syminfo.mintick)
 TZ = timezone(timedelta(hours=3, minutes=30))      # Tehran
+
+
+HTF = {}                           # cached 1H / 4H levels: (symbol, interval) -> (until, levels, cells)
+LOCK = threading.Lock()
+LAST = [0.0]
+
+
+def throttle():
+    """Stay under the exchange's request limit, also with several threads."""
+    with LOCK:
+        time.sleep(max(0.0, LAST[0] + 0.11 - time.time()))
+        LAST[0] = time.time()
 
 
 def get(url):
@@ -52,8 +63,8 @@ def candles(symbol, interval, pages):
     base = f"https://fapi.bitunix.com/api/v1/futures/market/kline?symbol={symbol}&interval={interval}&limit=200"
     rows, end, raw = {}, "", []
     for _ in range(pages):
+        throttle()
         body = get(base + end)
-        time.sleep(0.12)
         if not body.get("data"):
             break
         for d in body["data"]:
@@ -128,38 +139,46 @@ def first_rejections(m5, htf):
 
 
 def confirm(m5, idx, side, edge):
-    """Candles after the rejection candle m5[idx].
-
-    Returns ("signal", reversal candle, candles waited), ("cancel", None, n) or ("wait", None, n).
-    edge = box edge facing the price (box low for an upper box, box high for a lower box).
-    """
-    n = 0
-    for n, j in enumerate(range(idx + 1, len(m5)), 1):
-        x = m5[j]
-        if x["time"] != m5[j-1]["time"] + MS["5m"]:
-            return "cancel", None, n                  # gap in data
-        if side * (x["c"] - edge) >= 0:
-            return "cancel", None, n                  # closed inside / through the box
-        body = max(x["o"], x["c"]) if side == 1 else min(x["o"], x["c"])
-        if side * (x["c"] - x["o"]) < 0 and side * (body - edge) < 0:
-            return "signal", x, n                     # reversal candle, body outside
-        if MAX_WAIT and n >= MAX_WAIT:
-            return "cancel", None, n
-    return "wait", None, n
+    """Looks only at the candle right after the rejection candle m5[idx]."""
+    if idx + 1 >= len(m5):
+        return "wait", None
+    x = m5[idx + 1]
+    if x["time"] != m5[idx]["time"] + MS["5m"]:
+        return "cancel", None                         # gap in data
+    body = x["c"] if not BODY_OUTSIDE else (max if side == 1 else min)(x["o"], x["c"])
+    return ("signal", x) if side * (body - edge) < 0 else ("cancel", None)
 
 
-def check(symbol, sent, now):
+def htf_levels(symbol, interval, needed):
+    """Levels of one higher timeframe; downloaded again only when a needed candle has closed."""
+    ms = MS[interval]
+    cached = HTF.get((symbol, interval))
+    if not cached or cached[0] < needed // ms * ms:
+        until = int(time.time() * 1000) // ms * ms
+        k = candles(symbol, interval, 6)
+        cached = (until, *levels(k, ms, TICK[symbol]))
+        HTF[(symbol, interval)] = cached
+    return cached[1], cached[2]
+
+
+def check(symbol, sent, now, expect=0):
     m5 = candles(symbol, "5m", 2)
+    for _ in range(10):                               # the exchange may publish the candle a bit late
+        if m5 and m5[-1]["time"] >= expect:
+            break
+        time.sleep(0.5)
+        m5 = candles(symbol, "5m", 2)
     htf = []
     for name, interval in (("1H", "1h"), ("4H", "4h")):
-        lvs, cells = levels(candles(symbol, interval, 6), MS[interval], TICK[symbol])
+        # candle 1 opened two 5m candles ago: levels closed before that are enough
+        lvs, cells = htf_levels(symbol, interval, int(now) - 2 * MS["5m"])
         htf.append((name, MS[interval], lvs, cells))
     groups = {}
     for key, (c, name, side, price, lo, hi, idx) in first_rejections(m5, htf).items():
         key = f"{symbol}-{key}"
         if key in sent:
             continue
-        status, r, waited = confirm(m5, idx, side, lo if side == 1 else hi)
+        status, r = confirm(m5, idx, side, lo if side == 1 else hi)
         if status == "wait":
             continue                                  # not decided yet: check again next run
         sent.append(key)                              # one decision per box (signal or cancelled)
@@ -168,35 +187,43 @@ def check(symbol, sent, now):
             line = (f"• باکس نقدینگی {name} - {kind}\n"
                     f"  سطح: {price:.8g}\n"
                     f"  محدوده باکس: {lo:.8g} تا {hi:.8g}\n"
-                    f"  کندل اول (ریجکشن): High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}\n"
-                    f"  کندل برگشتی: {waited} کندل بعد از ریجکشن")
+                    f"  کندل اول: High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}")
             groups.setdefault((r["time"], side), (r, []))[1].append(line)
     for (t, side), (c, zones) in sorted(groups.items()):
         when = datetime.fromtimestamp((t + MS["5m"]) / 1000, TZ)
         title = "🔴 Bearish" if side == 1 else "🟢 Bullish"
-        what = ("کندل اول سایه‌اش وارد باکس (سقف) شد و بدنه‌اش بیرون باکس بسته شد؛ سپس کندل برگشتی (نزولی) با بدنه بیرون باکس بسته شد و تا آن لحظه هیچ کندلی داخل باکس کلوز نداد."
-                if side == 1 else
-                "کندل اول سایه‌اش وارد باکس (کف) شد و بدنه‌اش بیرون باکس بسته شد؛ سپس کندل برگشتی (صعودی) با بدنه بیرون باکس بسته شد و تا آن لحظه هیچ کندلی داخل باکس کلوز نداد.")
         send(f"{title} | {symbol} | 5m\n"
-             f"تأیید کندل برگشتی:\n{what}\n\n"
+             f"کندل دوم هم بدنه‌اش بیرون باکس بسته شد.\n\n"
              + "\n".join(zones) +
-             f"\n\nکندل تأیید: Open {c['o']:.8g} | High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}"
+             f"\n\nکندل دوم: Open {c['o']:.8g} | High {c['h']:.8g} | Low {c['l']:.8g} | Close {c['c']:.8g}"
              f"\nزمان بسته شدن: {when:%Y-%m-%d %H:%M} (تهران)")
 
 
-def run(sent):
-    failed = 0
-    for symbol in SYMBOLS:
+def run(sent, expect=0):
+    def one(symbol):
         try:
-            check(symbol, sent, time.time() * 1000)
+            check(symbol, sent, time.time() * 1000, expect)
+            return 0
         except Exception as e:                        # one coin must not stop the others
-            failed += 1
             print(symbol, "error:", type(e).__name__, getattr(e, "code", ""))
+            return 1
+    with ThreadPoolExecutor(max_workers=len(SYMBOLS)) as pool:
+        failed = sum(pool.map(one, SYMBOLS))
     del sent[:-2000]
     with open(STATE, "w") as f:
         json.dump(sent, f)
-    if failed == len(SYMBOLS):
+    if failed == len(SYMBOLS) and not expect:
         raise SystemExit("all symbols failed")
+
+
+def warm_up():
+    """Download 1H / 4H data between 5m closes, so it does not delay a signal."""
+    for symbol in SYMBOLS:
+        for interval in ("1h", "4h"):
+            try:
+                htf_levels(symbol, interval, int(time.time() * 1000))
+            except Exception as e:
+                print(symbol, "error:", type(e).__name__)
 
 
 def main():
@@ -205,9 +232,11 @@ def main():
         send("✅ ربات باکس‌های نقدینگی وصل شد")
     if "loop" not in sys.argv:
         return run(sent)
-    while True:                                       # own computer
-        run(sent)
-        time.sleep(300 - time.time() % 300 + 3)       # just after each 5m close
+    run(sent)
+    while True:                                       # own computer: wake 1s after every 5m close
+        warm_up()
+        time.sleep(300 - time.time() % 300 + 1)
+        run(sent, int(time.time()) // 300 * 300_000 - MS["5m"])
 
 
 if __name__ == "__main__":
